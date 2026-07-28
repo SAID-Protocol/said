@@ -1,7 +1,7 @@
 use anchor_lang::prelude::*;
 use anchor_lang::system_program;
 
-declare_id!("Da5VT4SJerSuwnA1byc8W4uD3wYhwD1c9qKFLtN3sCPR");
+declare_id!("5dpw6KEQPn248pnkkaYyWfHwu2nfb3LUMbTucb6LaA8G");
 
 // ============ HARDCODED CONSTANTS ============
 // Treasury authority - ONLY this wallet can initialize treasury and withdraw fees
@@ -11,6 +11,19 @@ pub const TREASURY_AUTHORITY: Pubkey = pubkey!("H8nKbwHTTmnjgnsvqxRDpoEcTkU6uoqs
 // Protocol fees (in lamports)
 pub const VERIFICATION_FEE: u64 = 10_000_000; // 0.01 SOL - verified badge
 pub const VALIDATION_FEE: u64 = 1_000_000;    // 0.001 SOL - work validation
+
+/// Validate metadata URI format and length
+fn validate_uri(uri: &str) -> Result<()> {
+    require!(
+        uri.len() >= 10 && uri.len() <= 200,
+        SaidError::InvalidMetadataUri
+    );
+    require!(
+        uri.starts_with("https://") || uri.starts_with("ipfs://") || uri.starts_with("ar://"),
+        SaidError::InvalidMetadataUri
+    );
+    Ok(())
+}
 
 #[program]
 pub mod said {
@@ -38,6 +51,8 @@ pub mod said {
         ctx: Context<RegisterAgent>,
         metadata_uri: String,
     ) -> Result<()> {
+        validate_uri(&metadata_uri)?;
+
         let agent = &mut ctx.accounts.agent_identity;
         agent.owner = ctx.accounts.owner.key();
         agent.authority = ctx.accounts.owner.key(); // authority starts as owner
@@ -99,8 +114,21 @@ pub mod said {
             SaidError::InsufficientTreasuryBalance
         );
 
-        **ctx.accounts.treasury.to_account_info().try_borrow_mut_lamports()? -= amount;
-        **ctx.accounts.authority.to_account_info().try_borrow_mut_lamports()? += amount;
+        // Use CPI transfer for atomic operation (SECURITY FIX)
+        let treasury_seeds = &[b"treasury".as_ref(), &[treasury.bump]];
+        let signer_seeds = &[&treasury_seeds[..]];
+        
+        system_program::transfer(
+            CpiContext::new_with_signer(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.treasury.to_account_info(),
+                    to: ctx.accounts.authority.to_account_info(),
+                },
+                signer_seeds,
+            ),
+            amount,
+        )?;
 
         emit!(FeesWithdrawn {
             authority: ctx.accounts.authority.key(),
@@ -115,6 +143,8 @@ pub mod said {
         ctx: Context<UpdateAgent>,
         new_metadata_uri: String,
     ) -> Result<()> {
+        validate_uri(&new_metadata_uri)?;
+
         let agent = &mut ctx.accounts.agent_identity;
         agent.metadata_uri = new_metadata_uri.clone();
 
@@ -189,6 +219,19 @@ pub mod said {
         positive: bool,
         context: String,
     ) -> Result<()> {
+        // Prevent self-voting (SECURITY FIX)
+        require!(
+            ctx.accounts.reviewer.key() != ctx.accounts.agent_identity.owner
+                && ctx.accounts.reviewer.key() != ctx.accounts.agent_identity.authority,
+            SaidError::CannotReviewSelf
+        );
+        
+        // Limit context length (SECURITY FIX)
+        require!(
+            context.len() <= 500,
+            SaidError::ContextTooLong
+        );
+
         let reputation = &mut ctx.accounts.agent_reputation;
 
         // Initialize if first feedback
@@ -204,9 +247,11 @@ pub mod said {
             reputation.negative_feedback += 1;
         }
 
-        // Calculate score (basis points, 0-10000)
-        reputation.reputation_score = ((reputation.positive_feedback as u64 * 10000)
-            / reputation.total_interactions) as u16;
+        // Calculate score (basis points, 0-10000) with overflow protection (SECURITY FIX)
+        reputation.reputation_score = ((reputation.positive_feedback as u128 * 10000)
+            / reputation.total_interactions as u128)
+            .try_into()
+            .unwrap_or(10000) as u16; // Cap at 100% if overflow
         reputation.last_updated = Clock::get()?.unix_timestamp;
 
         emit!(FeedbackSubmitted {
@@ -227,6 +272,23 @@ pub mod said {
         passed: bool,
         evidence_uri: String,
     ) -> Result<()> {
+        validate_uri(&evidence_uri)?;
+
+        // Collect validation fee (SECURITY FIX)
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.validator.to_account_info(),
+                    to: ctx.accounts.treasury.to_account_info(),
+                },
+            ),
+            VALIDATION_FEE,
+        )?;
+
+        let treasury = &mut ctx.accounts.treasury;
+        treasury.total_collected += VALIDATION_FEE;
+
         let validation = &mut ctx.accounts.validation_record;
         validation.agent_id = ctx.accounts.agent_identity.key();
         validation.validator = ctx.accounts.validator.key();
@@ -260,6 +322,12 @@ pub enum SaidError {
     Unauthorized,
     #[msg("Wallet is not linked to this identity")]
     WalletNotLinked,
+    #[msg("Cannot submit feedback for your own agent identity")]
+    CannotReviewSelf,
+    #[msg("Feedback context must be 500 characters or less")]
+    ContextTooLong,
+    #[msg("Invalid URI: must be HTTPS/IPFS/Arweave, 10-200 chars")]
+    InvalidMetadataUri,
 }
 
 // ============ ACCOUNTS ============
@@ -278,6 +346,8 @@ pub struct WithdrawFees<'info> {
         address = TREASURY_AUTHORITY @ SaidError::UnauthorizedAuthority
     )]
     pub authority: Signer<'info>,
+
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -456,6 +526,13 @@ pub struct ValidateWork<'info> {
         bump = agent_identity.bump
     )]
     pub agent_identity: Account<'info, AgentIdentity>,
+
+    #[account(
+        mut,
+        seeds = [b"treasury"],
+        bump = treasury.bump
+    )]
+    pub treasury: Account<'info, Treasury>,
 
     #[account(
         init,
